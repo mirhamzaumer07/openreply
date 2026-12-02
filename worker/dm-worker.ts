@@ -1,9 +1,22 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
+import { createIntegrationWorker } from "@/lib/queue/integration-worker";
+import {
+  maybeStartMaintenanceScheduler,
+  stopMaintenanceScheduler,
+} from "@/lib/maintenance/scheduler";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import os from "node:os";
 
 const worker = createDMWorker();
+// Content Portal integration (Section E2) — both disabled by default, and
+// each independently gated so enabling the scheduler never implies enabling
+// the integration API or vice versa.
+const integrationWorker =
+  process.env.ENABLE_CONTENT_PORTAL_INTEGRATION === "true"
+    ? createIntegrationWorker()
+    : null;
+void maybeStartMaintenanceScheduler();
 const startedAt = new Date().toISOString();
 const HEARTBEAT_INTERVAL_MS = 30_000;
 // Polling safety net for comments that webhooks miss. Runs in the worker because
@@ -48,6 +61,8 @@ async function shutdown(signal: string) {
   clearInterval(heartbeatTimer);
   clearInterval(pollTimer);
   await worker.close();
+  await integrationWorker?.close();
+  await stopMaintenanceScheduler();
   process.exit(0);
 }
 

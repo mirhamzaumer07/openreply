@@ -74,6 +74,8 @@ export async function reconcileComments(): Promise<void> {
       wholeWordMatch: true,
       publicReplyEnabled: true,
       workspaceId: true,
+      integrationSource: true,
+      createdAt: true,
       instagramAccount: {
         select: {
           id: true,
@@ -85,10 +87,38 @@ export async function reconcileComments(): Promise<void> {
     },
   });
 
-  const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
+  const globalSinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, string | null>();
 
   for (const automation of automations) {
+    // Integration-managed campaigns get a second, campaign-specific floor:
+    // createdAt — the moment Content Portal first prepared this exact
+    // keyword/response combination, always defined, no optional field
+    // involved. A comment posted before that moment could never have been
+    // answered by THIS automation anyway (its config didn't exist yet), so
+    // excluding it is both safe and semantically correct — this is what
+    // keeps a late-configured or historical-post campaign from surprising
+    // people with a reply to a backlog of comments nobody intended it to
+    // react to, even though those comments might still fall inside the
+    // global 72h window.
+    //
+    // This does NOT cost the designed "recover the gap between publication
+    // and activation" behavior: in the normal flow prepare always precedes
+    // the real publish (which always precedes activation), so createdAt is
+    // already <= every comment that can exist on the post. It only bites
+    // when activation is unusually delayed well past 72h (where the global
+    // floor is already the more restrictive one, so createdAt is a no-op) or
+    // when a campaign deliberately targets a pre-existing/historical post
+    // (where restricting to "comments since this automation existed" is the
+    // intended, conservative behavior, not a bug).
+    //
+    // Manual campaigns are entirely unaffected — integrationSource is never
+    // "CONTENT_PORTAL" for them, so Math.max always reduces to globalSinceMs.
+    const sinceMs =
+      automation.integrationSource === "CONTENT_PORTAL"
+        ? Math.max(globalSinceMs, automation.createdAt.getTime())
+        : globalSinceMs;
+
     const stat = await sweepCampaign(automation, sinceMs, tokenCache).catch(
       (error): SweepStat => ({
         campaign: automation.name,

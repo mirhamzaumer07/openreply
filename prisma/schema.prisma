@@ -203,6 +203,36 @@ model Automation {
   reportShareSlug    String? @unique
   reportShareEnabled Boolean @default(true)
 
+  // --- Content Portal integration (Section E2) -----------------------------
+  // All of this is null/default for every manually-created campaign and is
+  // only ever written by the external API (app/api/external/v1/**). A
+  // manually-created campaign (integrationSource "MANUAL") is never touched by
+  // any external-API code path — these fields exist purely to let that code
+  // recognise and manage ONLY the rows it created.
+  integrationSource IntegrationSource @default(MANUAL)
+  // Stable idempotency key supplied by the caller, e.g. "contentportal:<postId>".
+  // Unique across the whole table (not just per-workspace) so a reused key can
+  // never silently resolve against a different workspace/account.
+  externalRef       String?            @unique
+  integrationStatus IntegrationStatus?
+  // Fencing token: bumped on every prepare/update/cancel. An in-flight
+  // resolve-and-activate job captures this value when enqueued and aborts if
+  // it no longer matches when the job actually runs — the mechanism that
+  // invalidates a stale activation after a cancellation or edit.
+  configVersion     Int                @default(0)
+  activationError          String?
+  activationAttempts       Int       @default(0)
+  lastActivationAttemptAt  DateTime?
+  // When the post actually went live, as reported by Content Portal (optional
+  // supporting context on /activate — never used as, or in place of, the
+  // resolved native media id). Audit/display metadata only; the comment
+  // reconciler's eligibility floor is createdAt (see its own module comment
+  // for why that, not this, is the correct bound).
+  publicationTimestamp     DateTime?
+  // Set once, only by a successful resolve-and-activate (never on PREPARED/
+  // FAILED/CANCELLED) — when this specific campaign actually went live.
+  activatedAt              DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -379,10 +409,26 @@ enum OperationalEventSource {
   TOKEN_REFRESH
   HEALTH
   SYSTEM
+  SCHEDULER
 }
 
 enum OperationalEventLevel {
   INFO
   WARNING
   ERROR
+}
+
+enum IntegrationSource {
+  MANUAL
+  CONTENT_PORTAL
+}
+
+// Lifecycle of an integration-managed campaign. Null (via Automation.integrationStatus
+// being nullable) for every manually-created campaign, which has no such lifecycle.
+enum IntegrationStatus {
+  PREPARED   // Inactive, config staged, no post bound yet.
+  ACTIVATING // A resolve-and-activate job is resolving the native media id.
+  ACTIVE     // Resolved and bound; isActive=true; comments are being matched.
+  FAILED     // Resolution exhausted its retries, or was ambiguous/not found.
+  CANCELLED  // Deactivated by the integration; terminal — externalRef is "spent".
 }
