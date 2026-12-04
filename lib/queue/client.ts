@@ -18,6 +18,44 @@ export function getRedisConnection(): Redis {
   return connection;
 }
 
+// E4 round-2 fix — a SEPARATE, bounded, fail-fast connection for a Queue PRODUCER (a `.add()`
+// call), as distinct from the connection above, which BullMQ's own Workers (and this app's
+// existing DM-processing Queue) correctly require `maxRetriesPerRequest: null` for (Workers issue
+// blocking commands that a per-request retry limit would break). A producer's `.add()` has no
+// such requirement, and inheriting the Worker's "retry forever" setting means an outage leaves the
+// caller's HTTP request hanging indefinitely instead of failing fast — exactly what a real,
+// Redis-unavailable test of the activation endpoint exposed. Deliberately its OWN singleton
+// connection, not a config change to getRedisConnection() above: the existing DM-processing Queue/
+// Worker and the integration Worker are untouched by this fix (same connection object, same
+// behavior as before) — only the integration activation Queue's producer side moves to this one.
+// Real testing (not assumed) surfaced a genuine tradeoff here: `retryStrategy: () => null` gives
+// the fastest, most deterministic per-command failure (~3s, confirmed against a real unreachable
+// Redis) but PERMANENTLY stops ioredis from ever reconnecting once given up — a transient Redis
+// outage would then break activation forever until the whole Web process restarted, even after
+// Redis recovered, which is worse than the bug being fixed. Letting ioredis's own retryStrategy
+// keep retrying forever instead (never returning null) avoided that, but measured slower and less
+// predictable per-command latency (~7s against the same real test) — too close to Content Portal's
+// 8s client timeout for comfort. Resolved by keeping the fast, deterministic `() => null` behavior
+// per connection object, with the CALLER (lib/queue/integration-client.ts's getIntegrationQueue)
+// responsible for discarding and recreating both the connection and the Queue bound to it once the
+// connection has genuinely reached ioredis's terminal 'end' state — see that function's own
+// comment for why the Queue object itself, not just the connection, must be recreated together.
+// This factory deliberately does NOT cache a singleton itself — that decision belongs entirely to
+// the one caller that needs it, so there is only one place a stale pairing could ever occur.
+export function createBoundedQueueProducerConnection(): Redis {
+  const conn = new Redis(process.env.REDIS_URL!, {
+    maxRetriesPerRequest: 1, // fail a command fast rather than retry forever
+    connectTimeout: 2000, // fail an unreachable initial connection fast
+    retryStrategy: () => null, // stop THIS connection object's own reconnection attempts once it fails
+    enableOfflineQueue: false, // never silently buffer a command while disconnected/connecting — reject it immediately instead
+  });
+  // A connection-level 'error' event that nothing else listens for would otherwise crash the
+  // Node process (ioredis emits 'error' on every failed (re)connect attempt) — the `.add()`
+  // call's own rejection is what the caller actually needs; this just keeps the process alive.
+  conn.on("error", () => {});
+  return conn;
+}
+
 // ─── DM Queue ───────────────────────────────────────────────────────────────────
 
 export type CommentSource = "WEBHOOK" | "POLLING";

@@ -220,6 +220,14 @@ model Automation {
   // it no longer matches when the job actually runs — the mechanism that
   // invalidates a stale activation after a cancellation or edit.
   configVersion     Int                @default(0)
+  // Caller-supplied (Content Portal's own PostAutomation.configVersion)
+  // ordering token — entirely separate from configVersion above, which is
+  // OpenReply's OWN internal job-fencing counter. Null for every row where
+  // the caller never sent one (fully backward compatible — updateAutomationConfig
+  // falls back to its original unconditional-overwrite behavior whenever a
+  // request omits it). See updateAutomationConfig's own comment for the
+  // compare-and-swap semantics this enables (E4 remote-ordering fix).
+  callerRevision    Int?
   activationError          String?
   activationAttempts       Int       @default(0)
   lastActivationAttemptAt  DateTime?
@@ -245,6 +253,19 @@ model Automation {
   @@index([workspaceId])
   @@index([instagramAccountId])
   @@index([postId])
+}
+
+// E4 tombstone — deliberately NOT a foreign key to Automation (an automation
+// row may never have existed at all for the externalRef being cancelled: the
+// exact case this exists for). Blocks a delayed/out-of-order "prepare" from
+// resurrecting an externalRef that was already cancelled before any Automation
+// row for it was ever created — see cancelAutomation's and prepareAutomation's
+// own comments. No relations at all, by design, same reasoning as Content
+// Portal's own OpenReplyCancellationOutbox table on the other side of this
+// integration: nothing should ever cascade this away.
+model CancelledExternalRef {
+  externalRef String   @id
+  createdAt   DateTime @default(now())
 }
 
 model DmLog {

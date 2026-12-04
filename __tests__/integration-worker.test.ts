@@ -169,6 +169,23 @@ describe("resolve-and-activate processor", () => {
     });
   });
 
+  it("E4 round-2 — resolves media using ONLY this automation's own bound Instagram account's decrypted token, never any other account's", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(
+      automation({ instagramAccount: { accessToken: "encrypted-for-account-A" } })
+    );
+    mockDecryptToken.mockImplementation((encrypted: string) =>
+      encrypted === "encrypted-for-account-A" ? "decrypted-for-account-A" : "WRONG-ACCOUNT-TOKEN"
+    );
+    mockResolveNativeMediaId.mockResolvedValue({ outcome: "not_found" });
+
+    await capturedProcessor({
+      data: { automationId: "auto_1", fencingToken: 1, publishedUrl: "u" },
+    }).catch(() => {}); // not_found throws to trigger BullMQ retry — irrelevant to this assertion
+
+    expect(mockDecryptToken).toHaveBeenCalledWith("encrypted-for-account-A");
+    expect(mockResolveNativeMediaId).toHaveBeenCalledWith("decrypted-for-account-A", "u");
+  });
+
   it("does not throw when activation was superseded between read and write (updateMany count 0)", async () => {
     mockPrisma.automation.findUnique.mockResolvedValue(automation());
     mockDecryptToken.mockReturnValue("plain-token");

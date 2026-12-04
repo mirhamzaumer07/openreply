@@ -20,11 +20,8 @@ export async function POST(request: NextRequest, { params }: RouteProps) {
 
   const { externalRef } = await params;
   try {
-    const automation = await cancelAutomation(auth.context, externalRef);
-    return externalApiOk({
-      externalRef: automation.externalRef,
-      status: automation.integrationStatus,
-    });
+    const result = await cancelAutomation(auth.context, externalRef);
+    return externalApiOk(result);
   } catch (error) {
     if (error instanceof AutomationServiceError) {
       return automationServiceErrorResponse(error);

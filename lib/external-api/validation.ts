@@ -25,6 +25,11 @@ export const externalAutomationConfigSchema = z
     followPromptButtonLabel: z.string().max(20).optional().nullable(),
     linkButtonLabel: z.string().max(20).optional().nullable(),
     trackedDestinationUrl: z.string().url().optional().nullable(),
+    // Caller-supplied ordering token (Content Portal's own PostAutomation.configVersion) —
+    // entirely optional, for full backward compatibility with any existing consumer that never
+    // sends it (see updateAutomationConfig in automation-service.ts for the compare-and-swap
+    // semantics this enables once present). Never required, never defaulted.
+    callerRevision: z.number().int().nonnegative().optional(),
   })
   .strict()
   .refine((d) => d.matchAnyWord || d.keywords.length >= 1, {

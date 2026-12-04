@@ -16,30 +16,48 @@ const {
     }
   }
 
-  return {
-    mockPrisma: {
-      automation: {
-        create: vi.fn(),
-        findUnique: vi.fn(),
-        findUniqueOrThrow: vi.fn(),
-        update: vi.fn(),
-        updateMany: vi.fn(),
-        delete: vi.fn(),
-      },
-      trackedLink: {
-        findFirst: vi.fn(),
-        update: vi.fn(),
-        create: vi.fn(),
-        delete: vi.fn(),
-        deleteMany: vi.fn(),
-      },
-      instagramAccount: {
-        findFirst: vi.fn(),
-      },
-      dmLog: {
-        count: vi.fn().mockResolvedValue(0),
-      },
+  const mockPrisma = {
+    automation: {
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      findUniqueOrThrow: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+      delete: vi.fn(),
     },
+    cancelledExternalRef: {
+      findUnique: vi.fn(),
+      upsert: vi.fn(),
+    },
+    trackedLink: {
+      findFirst: vi.fn(),
+      update: vi.fn(),
+      create: vi.fn(),
+      delete: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+    instagramAccount: {
+      findFirst: vi.fn(),
+    },
+    dmLog: {
+      count: vi.fn().mockResolvedValue(0),
+    },
+    // $executeRaw is called as a tagged template (`` tx.$executeRaw`...` ``)
+    // purely for its pg_advisory_xact_lock side effect — nothing reads its
+    // return value, so a plain resolved mock is sufficient.
+    $executeRaw: vi.fn().mockResolvedValue(0),
+    // prepareAutomation/cancelAutomation run inside prisma.$transaction(fn) —
+    // assigned just below as a direct passthrough of mockPrisma itself as
+    // `tx` (declared separately from the object literal above to avoid a
+    // circular reference while still typing cleanly, no `any` required), so
+    // every test above and below can keep mocking mockPrisma.automation.* /
+    // mockPrisma.cancelledExternalRef.* directly without a separate tx double.
+    $transaction: vi.fn<(fn: (tx: unknown) => unknown) => unknown>(),
+  };
+  mockPrisma.$transaction.mockImplementation((fn) => fn(mockPrisma));
+
+  return {
+    mockPrisma,
     mockGenerateReportShareSlug: vi.fn(() => "report-slug"),
     mockGenerateTrackedLinkSlug: vi.fn(() => "link-slug"),
     mockQueueAdd: vi.fn(),
@@ -106,6 +124,27 @@ function automationRow(overrides: Record<string, unknown> = {}) {
     postId: null,
     postUrl: null,
     configVersion: 0,
+    // A real Prisma row always has this nullable column present (null, never
+    // absent/undefined) — explicit here so `stored !== null` in
+    // updateAutomationConfig behaves exactly as it does against a genuine DB
+    // row, not as "undefined !== null" (which would be true and wrongly treat
+    // every un-overridden fixture as already revision-controlled).
+    callerRevision: null,
+    // Mirrors configToAutomationData(baseConfig) exactly — the "currently
+    // stored config" a realistic row would carry if it had actually been
+    // created/updated from baseConfig, which most tests implicitly assume.
+    name: "Launch post",
+    keywords: ["LINK"],
+    matchAnyWord: false,
+    wholeWordMatch: true,
+    dmMessage: "Here's your link!",
+    publicReplyEnabled: false,
+    publicReplyMessages: [],
+    publicReplyMessage: null,
+    requireFollow: false,
+    followPromptMessage: null,
+    followPromptButtonLabel: null,
+    linkButtonLabel: null,
     createdAt: new Date("2026-12-01T00:00:00Z"),
     updatedAt: new Date("2026-12-01T00:00:00Z"),
     ...overrides,
@@ -116,6 +155,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.dmLog.count.mockResolvedValue(0);
   mockPrisma.instagramAccount.findFirst.mockResolvedValue({ id: "ig_1" });
+  // Default: externalRef has never been cancelled-before-prepare. Individual
+  // tombstone tests override this.
+  mockPrisma.cancelledExternalRef.findUnique.mockResolvedValue(null);
+  mockPrisma.cancelledExternalRef.upsert.mockResolvedValue({ externalRef: "x", createdAt: new Date() });
 });
 
 describe("prepareAutomation", () => {
@@ -205,6 +248,35 @@ describe("prepareAutomation", () => {
       })
     ).rejects.toMatchObject({ code: "ALREADY_CANCELLED" });
   });
+
+  it("E4: refuses to create a campaign for an externalRef that was tombstoned by a cancel arriving before any prepare", async () => {
+    mockPrisma.cancelledExternalRef.findUnique.mockResolvedValue({
+      externalRef: "contentportal:post_1",
+      createdAt: new Date(),
+    });
+
+    await expect(
+      prepareAutomation(ctx, {
+        externalRef: "contentportal:post_1",
+        instagramAccountId: "ig_1",
+        config: baseConfig,
+      })
+    ).rejects.toMatchObject({ code: "ALREADY_CANCELLED" });
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
+  });
+
+  it("E4: persists the caller-supplied revision on a fresh create", async () => {
+    mockPrisma.automation.create.mockResolvedValue(automationRow({ callerRevision: 5 }));
+
+    await prepareAutomation(ctx, {
+      externalRef: "contentportal:post_1",
+      instagramAccountId: "ig_1",
+      config: { ...baseConfig, callerRevision: 5 },
+    });
+
+    const createData = mockPrisma.automation.create.mock.calls[0][0].data;
+    expect(createData.callerRevision).toBe(5);
+  });
 });
 
 describe("updateAutomation", () => {
@@ -239,6 +311,109 @@ describe("updateAutomation", () => {
 
     const data = mockPrisma.automation.update.mock.calls[0][0].data;
     expect(data).not.toHaveProperty("integrationStatus");
+  });
+
+  describe("E4: callerRevision fencing", () => {
+    it("applies a newer revision via a fenced updateMany and records it", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 2 }));
+      mockPrisma.automation.updateMany.mockResolvedValue({ count: 1 });
+      mockPrisma.automation.findUniqueOrThrow.mockResolvedValue(
+        automationRow({ callerRevision: 3 })
+      );
+
+      await updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 3 });
+
+      expect(mockPrisma.automation.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "auto_1", callerRevision: 2 },
+          data: expect.objectContaining({ callerRevision: 3 }),
+        })
+      );
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    });
+
+    it("treats null stored revision as 'older than anything' — first revision ever applies", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: null }));
+      mockPrisma.automation.updateMany.mockResolvedValue({ count: 1 });
+      mockPrisma.automation.findUniqueOrThrow.mockResolvedValue(
+        automationRow({ callerRevision: 0 })
+      );
+
+      await updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 0 });
+
+      expect(mockPrisma.automation.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: "auto_1", callerRevision: null } })
+      );
+    });
+
+    it("is idempotent on an exact retry of the already-applied revision — no write at all", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 4 }));
+
+      await updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 4 });
+
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    });
+
+    it("deterministically rejects a stale/delayed older revision with CONFLICT, never applying it", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 7 }));
+
+      await expect(
+        updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 3 })
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    });
+
+    it("returns CONFLICT (never silently merges) when a concurrent writer already moved callerRevision", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 2 }));
+      mockPrisma.automation.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 3 })
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    });
+
+    it("omitting callerRevision entirely preserves the original unconditional-overwrite behavior — ONLY for a row that has NEVER been fenced (stored callerRevision is null)", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: null }));
+      mockPrisma.automation.update.mockResolvedValue(automationRow());
+
+      await updateAutomation(ctx, "contentportal:post_1", baseConfig);
+
+      expect(mockPrisma.automation.update).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("E4 round-2 fix — a legacy request omitting callerRevision is REJECTED once the row has already entered revision-controlled operation, never silently bypassing the fence", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 9 }));
+
+      await expect(
+        updateAutomation(ctx, "contentportal:post_1", baseConfig) // baseConfig has no callerRevision
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("E4 round-2 fix — an identical-content retry under the same already-applied revision is idempotent (no write)", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 4 }));
+
+      await updateAutomation(ctx, "contentportal:post_1", { ...baseConfig, callerRevision: 4 });
+
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    });
+
+    it("E4 round-2 fix — a DIFFERENT payload under the same already-applied revision is rejected deterministically, never silently applied or silently ignored", async () => {
+      mockPrisma.automation.findUnique.mockResolvedValue(automationRow({ callerRevision: 4 }));
+
+      await expect(
+        updateAutomation(ctx, "contentportal:post_1", {
+          ...baseConfig, callerRevision: 4, dmMessage: "A completely different message",
+        })
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.updateMany).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -419,6 +594,41 @@ describe("cancelAutomation", () => {
 
     await cancelAutomation(ctx, "contentportal:post_1");
     expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    expect(mockPrisma.cancelledExternalRef.upsert).not.toHaveBeenCalled();
+  });
+
+  it("E4: tombstones an externalRef that has no Automation row at all, so a delayed prepare can't resurrect it", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(null);
+
+    const result = await cancelAutomation(ctx, "contentportal:never-prepared");
+
+    expect(result).toEqual({ externalRef: "contentportal:never-prepared", status: "CANCELLED" });
+    expect(mockPrisma.cancelledExternalRef.upsert).toHaveBeenCalledWith({
+      where: { externalRef: "contentportal:never-prepared" },
+      create: { externalRef: "contentportal:never-prepared" },
+      update: {},
+    });
+    expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+  });
+
+  it("E4: repeated cancels of an already-tombstoned ref stay idempotent", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(null);
+
+    await cancelAutomation(ctx, "contentportal:never-prepared");
+    await cancelAutomation(ctx, "contentportal:never-prepared");
+
+    expect(mockPrisma.cancelledExternalRef.upsert).toHaveBeenCalledTimes(2);
+  });
+
+  it("E4: never tombstones a row that exists but belongs to a different workspace — preserves NOT_FOUND", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(
+      automationRow({ workspaceId: "ws_other" })
+    );
+
+    await expect(cancelAutomation(ctx, "contentportal:post_1")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(mockPrisma.cancelledExternalRef.upsert).not.toHaveBeenCalled();
   });
 });
 
