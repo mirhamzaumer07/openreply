@@ -3,6 +3,7 @@ import { getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
 import { getDMQueue } from "@/lib/queue/client";
 import { getWorkerAlerts, getWorkerHealth } from "@/lib/ops/worker-health";
+import { listAuthorizedAccountsHealth } from "@/lib/external-api/account-health";
 
 export const runtime = "nodejs";
 
@@ -22,6 +23,13 @@ export async function GET() {
     );
   }
 
+  // Section E5 (monitoring follow-up) — every account in this workspace, for the admin's own eyes
+  // (unlike the external API's listAuthorizedAccountsHealth call, which is scoped to only the
+  // accounts a given external caller is allowed to see).
+  const workspaceAccountIds = (
+    await prisma.instagramAccount.findMany({ where: { workspaceId }, select: { id: true } })
+  ).map((a) => a.id);
+
   const [
     queueCounts,
     workerHealth,
@@ -33,6 +41,7 @@ export async function GET() {
     integrationFailures,
     stuckActivating,
     activatingCount,
+    accountsHealth,
   ] = await Promise.all([
     getDMQueue().getJobCounts("waiting", "active", "delayed", "failed"),
     getWorkerHealth(),
@@ -141,6 +150,7 @@ export async function GET() {
     prisma.automation.count({
       where: { workspaceId, integrationSource: "CONTENT_PORTAL", integrationStatus: "ACTIVATING" },
     }),
+    listAuthorizedAccountsHealth(workspaceId, workspaceAccountIds),
   ]);
 
   return NextResponse.json({
@@ -162,6 +172,12 @@ export async function GET() {
         recentFailures: integrationFailures,
         stuckActivating,
       },
+      // Section E5 (monitoring follow-up) — Instagram account connection/token/webhook state plus
+      // real DM-delivery evidence per account, and workspace-level webhook-processing health. The
+      // same data Content Portal's external API exposes (app/api/external/v1/accounts), shown here
+      // too so ops doesn't need direct database access to see it.
+      accountsHealth: accountsHealth.accounts,
+      webhookHealth: accountsHealth.webhookHealth,
     },
   });
 }

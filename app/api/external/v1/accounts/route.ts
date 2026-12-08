@@ -9,10 +9,10 @@ export async function GET(request: NextRequest) {
   const auth = authenticateExternalRequest(request);
   if (!auth.ok) return authFailureResponse(auth.reason);
 
-  const accounts = await listAuthorizedAccountsHealth(
+  const { accounts, webhookHealth } = await listAuthorizedAccountsHealth(
     auth.context.workspaceId,
     auth.context.allowedInstagramAccountIds
   );
 
-  return externalApiOk({ accounts });
+  return externalApiOk({ accounts, webhookHealth });
 }

@@ -17,12 +17,25 @@ type AutomationCountArgs = { where: { workspaceId?: string } }
 const { mockPrisma, mockGetWorkspaceId, mockGetDMQueue, mockGetWorkerHealth, mockGetWorkerAlerts } =
   vi.hoisted(() => ({
     mockPrisma: {
-      webhookEvent: { findMany: vi.fn(async () => []) },
-      dmLog: { findMany: vi.fn(async () => []) },
+      webhookEvent: {
+        findMany: vi.fn(async () => []),
+        count: vi.fn(async () => 0),
+        findFirst: vi.fn(async () => null),
+      },
+      dmLog: {
+        findMany: vi.fn(async () => []),
+        count: vi.fn(async () => 0),
+        findFirst: vi.fn(async () => null),
+      },
       operationalEvent: { findMany: vi.fn(async () => []) },
       automation: {
         findMany: vi.fn((_args: AutomationFindManyArgs): Promise<unknown[]> => Promise.resolve([])),
         count: vi.fn((_args: AutomationCountArgs): Promise<number> => Promise.resolve(0)),
+      },
+      // Section E5 (monitoring follow-up) — backs listAuthorizedAccountsHealth, called directly
+      // (not mocked at module level) by this route.
+      instagramAccount: {
+        findMany: vi.fn((): Promise<Array<{ id: string; username?: string; webhookSubscribed?: boolean; tokenExpiresAt?: Date | null }>> => Promise.resolve([])),
       },
     },
     mockGetWorkspaceId: vi.fn(async (): Promise<string | null> => "workspace-1"),
@@ -80,6 +93,61 @@ describe("admin diagnostics route — Section E5 automationIntegrationHealth", (
       stuckActivatingThresholdMinutes: 90,
       recentFailures: [],
       stuckActivating: [],
+    });
+  });
+
+  describe("Section E5 (monitoring follow-up) — accountsHealth / webhookHealth", () => {
+    it("returns an empty account list and HEALTHY webhook status when there are no accounts or webhook events", async () => {
+      const res = await GET();
+      const body = await res.json();
+      expect(body.data.accountsHealth).toEqual([]);
+      expect(body.data.webhookHealth).toEqual({
+        status: "HEALTHY",
+        recentFailureCount: 0,
+        lastProcessedAt: null,
+      });
+    });
+
+    it("flags a workspace's webhook health as DEGRADED once recent failures hit the alert threshold", async () => {
+      mockPrisma.webhookEvent.count.mockResolvedValueOnce(3);
+      const res = await GET();
+      const body = await res.json();
+      expect(body.data.webhookHealth).toMatchObject({ status: "DEGRADED", recentFailureCount: 3 });
+    });
+
+    it("surfaces an account's connection state, token health, and delivery evidence", async () => {
+      mockPrisma.instagramAccount.findMany
+        .mockResolvedValueOnce([{ id: "acct-1" }]) // workspaceAccountIds query in the route itself
+        .mockResolvedValueOnce([
+          { id: "acct-1", username: "presence_re", webhookSubscribed: true, tokenExpiresAt: null },
+        ]); // listAuthorizedAccountsHealth's own query
+      mockPrisma.dmLog.count
+        .mockResolvedValueOnce(0) // recentSuccessCount
+        .mockResolvedValueOnce(4); // recentFailureCount — hits DELIVERY_FAILURE_ALERT_THRESHOLD
+      const res = await GET();
+      const body = await res.json();
+      expect(body.data.accountsHealth).toHaveLength(1);
+      expect(body.data.accountsHealth[0]).toMatchObject({
+        instagramAccountId: "acct-1",
+        username: "presence_re",
+        connectionState: "HEALTHY",
+        deliveryHealth: { status: "DEGRADED", recentSuccessCount: 0, recentFailureCount: 4 },
+      });
+    });
+
+    it("marks a disconnected account from an expired token even with zero recent DM activity", async () => {
+      mockPrisma.instagramAccount.findMany
+        .mockResolvedValueOnce([{ id: "acct-1" }])
+        .mockResolvedValueOnce([
+          { id: "acct-1", username: "presence_re", webhookSubscribed: true, tokenExpiresAt: new Date(Date.now() - 1000) },
+        ]);
+      const res = await GET();
+      const body = await res.json();
+      expect(body.data.accountsHealth[0]).toMatchObject({
+        connectionState: "DISCONNECTED",
+        tokenHealth: "EXPIRED",
+        deliveryHealth: { status: "NO_EVIDENCE" },
+      });
     });
   });
 

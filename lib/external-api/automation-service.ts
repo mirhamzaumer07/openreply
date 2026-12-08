@@ -5,6 +5,7 @@ import { generateTrackedLinkSlug } from "@/lib/tracking/server";
 import type { ExternalApiContext } from "./auth";
 import type { ExternalAutomationConfig } from "./validation";
 import { getIntegrationQueue, RESOLVE_AND_ACTIVATE_JOB } from "@/lib/queue/integration-client";
+import { computeConnectionState, getAutomationDeliveryHealth } from "./account-health";
 
 export type AutomationServiceErrorCode =
   | "ACCOUNT_NOT_AUTHORIZED"
@@ -441,9 +442,19 @@ export async function getAutomationStatus(
   externalRef: string
 ) {
   const automation = await findOwnedAutomation(ctx, externalRef);
-  const [sent, failed] = await Promise.all([
+  const [sent, failed, account, deliveryHealth] = await Promise.all([
     prisma.dmLog.count({ where: { automationId: automation.id, status: "SENT" } }),
     prisma.dmLog.count({ where: { automationId: automation.id, status: "FAILED" } }),
+    prisma.instagramAccount.findUnique({
+      where: { id: automation.instagramAccountId },
+      select: { webhookSubscribed: true, tokenExpiresAt: true },
+    }),
+    // Section E5 (monitoring follow-up) — this one automation's own recent delivery evidence,
+    // not the account-wide aggregate (that's in listAuthorizedAccountsHealth, for the background
+    // Slack sweep). Per-automation granularity here because this endpoint backs one specific
+    // post's own status display — an ACTIVE automation must not show as healthy purely from
+    // config/connection state without this.
+    getAutomationDeliveryHealth(automation.id),
   ]);
 
   return {
@@ -459,6 +470,10 @@ export async function getAutomationStatus(
     publicationTimestamp: automation.publicationTimestamp,
     activatedAt: automation.activatedAt,
     executionCounts: { sent, failed },
+    accountConnectionState: account
+      ? computeConnectionState(account.tokenExpiresAt, account.webhookSubscribed)
+      : "DISCONNECTED",
+    deliveryHealth,
     createdAt: automation.createdAt,
     updatedAt: automation.updatedAt,
   };

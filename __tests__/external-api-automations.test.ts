@@ -38,9 +38,16 @@ const {
     },
     instagramAccount: {
       findFirst: vi.fn(),
+      // Section E5 (monitoring follow-up) — backs getAutomationStatus's new
+      // accountConnectionState field (automation-service.ts), via
+      // computeConnectionState (lib/external-api/account-health.ts).
+      findUnique: vi.fn(),
     },
     dmLog: {
       count: vi.fn().mockResolvedValue(0),
+      // Section E5 (monitoring follow-up) — backs getAutomationDeliveryHealth's
+      // lastSuccessfulDeliveryAt (lib/external-api/account-health.ts).
+      findFirst: vi.fn().mockResolvedValue(null),
     },
     // $executeRaw is called as a tagged template (`` tx.$executeRaw`...` ``)
     // purely for its pg_advisory_xact_lock side effect — nothing reads its
@@ -86,6 +93,7 @@ import {
   requestActivation,
   cancelAutomation,
   deleteAutomation,
+  getAutomationStatus,
   AutomationServiceError,
 } from "../lib/external-api/automation-service";
 import type { ExternalApiContext } from "../lib/external-api/auth";
@@ -154,7 +162,9 @@ function automationRow(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.dmLog.count.mockResolvedValue(0);
+  mockPrisma.dmLog.findFirst.mockResolvedValue(null);
   mockPrisma.instagramAccount.findFirst.mockResolvedValue({ id: "ig_1" });
+  mockPrisma.instagramAccount.findUnique.mockResolvedValue({ webhookSubscribed: true, tokenExpiresAt: null });
   // Default: externalRef has never been cancelled-before-prepare. Individual
   // tombstone tests override this.
   mockPrisma.cancelledExternalRef.findUnique.mockResolvedValue(null);
@@ -695,5 +705,51 @@ describe("AutomationServiceError", () => {
     const err = new AutomationServiceError("NOT_FOUND", "no such campaign");
     expect(err.code).toBe("NOT_FOUND");
     expect(err.message).toBe("no such campaign");
+  });
+});
+
+describe("getAutomationStatus — Section E5 (monitoring follow-up) delivery/connection health", () => {
+  it("reports HEALTHY connection and NO_EVIDENCE delivery for a fully healthy, quiet automation", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(automationRow());
+    const status = await getAutomationStatus(ctx, "contentportal:post_1");
+    expect(status.accountConnectionState).toBe("HEALTHY");
+    expect(status.deliveryHealth).toEqual({
+      status: "NO_EVIDENCE",
+      recentSuccessCount: 0,
+      recentFailureCount: 0,
+      lastSuccessfulDeliveryAt: null,
+    });
+  });
+
+  it("reports DISCONNECTED when the account's token has expired, regardless of delivery history", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(automationRow());
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue({
+      webhookSubscribed: true,
+      tokenExpiresAt: new Date(Date.now() - 1000),
+    });
+    const status = await getAutomationStatus(ctx, "contentportal:post_1");
+    expect(status.accountConnectionState).toBe("DISCONNECTED");
+  });
+
+  it("reports DEGRADED delivery health when this automation has recent failures and no recent successes", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(automationRow());
+    mockPrisma.dmLog.count
+      .mockResolvedValueOnce(0) // sent (all-time, executionCounts)
+      .mockResolvedValueOnce(5) // failed (all-time, executionCounts)
+      .mockResolvedValueOnce(0) // recentSuccessCount (deliveryHealth)
+      .mockResolvedValueOnce(5); // recentFailureCount (deliveryHealth)
+    const status = await getAutomationStatus(ctx, "contentportal:post_1");
+    expect(status.deliveryHealth.status).toBe("DEGRADED");
+    expect(status.executionCounts).toEqual({ sent: 0, failed: 5 });
+  });
+
+  it("scopes delivery health to this automation's own id, not its account's other automations", async () => {
+    mockPrisma.automation.findUnique.mockResolvedValue(automationRow());
+    await getAutomationStatus(ctx, "contentportal:post_1");
+    const deliveryHealthCalls = mockPrisma.dmLog.count.mock.calls.slice(2); // after the 2 executionCounts calls
+    for (const call of deliveryHealthCalls) {
+      expect(call[0].where.automationId).toBe("auto_1");
+      expect(call[0].where.instagramAccountId).toBeUndefined();
+    }
   });
 });

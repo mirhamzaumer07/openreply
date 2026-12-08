@@ -71,7 +71,34 @@ interface DiagnosticsData {
       lastActivationAttemptAt: string | null;
     }>;
   };
+  // Section E5 (monitoring follow-up)
+  accountsHealth: Array<{
+    instagramAccountId: string;
+    username: string;
+    connectionState: "HEALTHY" | "DEGRADED" | "DISCONNECTED";
+    webhookSubscribed: boolean;
+    tokenHealth: "OK" | "EXPIRING_SOON" | "EXPIRED" | "UNKNOWN";
+    tokenExpiresAt: string | null;
+    deliveryHealth: {
+      status: "HEALTHY" | "DEGRADED" | "NO_EVIDENCE";
+      recentSuccessCount: number;
+      recentFailureCount: number;
+      lastSuccessfulDeliveryAt: string | null;
+    };
+  }>;
+  webhookHealth: {
+    status: "HEALTHY" | "DEGRADED";
+    recentFailureCount: number;
+    lastProcessedAt: string | null;
+  };
 }
+
+const HEALTH_TEXT_CLASS: Record<string, string> = {
+  HEALTHY: "text-success",
+  DEGRADED: "text-warning",
+  DISCONNECTED: "text-error",
+  NO_EVIDENCE: "text-muted",
+};
 
 function formatDate(value: string) {
   return new Date(value).toLocaleString();
@@ -331,6 +358,58 @@ export default function DiagnosticsPage() {
               </div>
             ) : (
               <EmptyState label="No recent Content Portal activation failures." />
+            )}
+          </div>
+        ) : (
+          <EmptyState label="No data." />
+        )}
+      </Section>
+
+      <Section title="Account Health">
+        {data ? (
+          <div className="space-y-4">
+            <p className="text-xs text-muted">
+              Webhook processing (workspace-wide):{" "}
+              <span className={HEALTH_TEXT_CLASS[data.webhookHealth.status]}>
+                {data.webhookHealth.status}
+              </span>
+              {" — "}
+              {data.webhookHealth.recentFailureCount} failure(s) in the last 24h
+              {data.webhookHealth.lastProcessedAt
+                ? ` · last processed ${formatDate(data.webhookHealth.lastProcessedAt)}`
+                : " · none processed yet"}
+              .
+            </p>
+            {data.accountsHealth.length ? (
+              data.accountsHealth.map((account) => (
+                <div key={account.instagramAccountId} className="border-b border-border pb-2 last:border-0">
+                  <p className="text-sm font-semibold text-foreground">
+                    @{account.username}{" "}
+                    <span className={HEALTH_TEXT_CLASS[account.connectionState]}>
+                      {account.connectionState}
+                    </span>
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    Token: {account.tokenHealth}
+                    {account.tokenExpiresAt ? ` (expires ${formatDate(account.tokenExpiresAt)})` : ""}
+                    {" · "}Webhook subscribed: {account.webhookSubscribed ? "yes" : "no"}
+                  </p>
+                  <p className="mt-1 text-xs">
+                    DM delivery:{" "}
+                    <span className={HEALTH_TEXT_CLASS[account.deliveryHealth.status]}>
+                      {account.deliveryHealth.status}
+                    </span>
+                    {" — "}
+                    {account.deliveryHealth.recentSuccessCount} sent / {account.deliveryHealth.recentFailureCount} failed
+                    {" in the last 24h"}
+                    {account.deliveryHealth.lastSuccessfulDeliveryAt
+                      ? ` · last success ${formatDate(account.deliveryHealth.lastSuccessfulDeliveryAt)}`
+                      : " · no confirmed deliveries on record"}
+                  </p>
+                </div>
+              ))
+            ) : (
+              <EmptyState label="No connected accounts." />
             )}
           </div>
         ) : (
