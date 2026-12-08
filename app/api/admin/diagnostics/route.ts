@@ -6,6 +6,13 @@ import { getWorkerAlerts, getWorkerHealth } from "@/lib/ops/worker-health";
 
 export const runtime = "nodejs";
 
+// Section E5 — beyond this, an ACTIVATING row has outlived the activation
+// worker's own full retry ladder ([60s,120s,300s,600s,900s,1800s], 6
+// attempts, ~63 minutes end to end — see lib/queue/integration-worker.ts)
+// with no terminal ACTIVE/FAILED resolution. That can only mean the worker
+// itself isn't processing the job, not an ordinary in-progress retry.
+const STUCK_ACTIVATING_THRESHOLD_MS = 90 * 60 * 1000;
+
 export async function GET() {
   const workspaceId = await getCurrentWorkspaceId();
   if (!workspaceId) {
@@ -23,6 +30,9 @@ export async function GET() {
     dmFailures,
     tokenRefreshFailures,
     operationalEvents,
+    integrationFailures,
+    stuckActivating,
+    activatingCount,
   ] = await Promise.all([
     getDMQueue().getJobCounts("waiting", "active", "delayed", "failed"),
     getWorkerHealth(),
@@ -89,6 +99,48 @@ export async function GET() {
         resolvedAt: true,
       },
     }),
+    // Section E5 — Content-Portal-originated automations only (integrationSource
+    // CONTENT_PORTAL); a manually-created campaign has no externalRef/caller to
+    // report a failure back to, so it is deliberately excluded from this section.
+    prisma.automation.findMany({
+      where: {
+        workspaceId,
+        integrationSource: "CONTENT_PORTAL",
+        integrationStatus: "FAILED",
+      },
+      orderBy: { lastActivationAttemptAt: "desc" },
+      take: 10,
+      select: {
+        id: true,
+        externalRef: true,
+        postId: true,
+        name: true,
+        activationError: true,
+        activationAttempts: true,
+        lastActivationAttemptAt: true,
+      },
+    }),
+    prisma.automation.findMany({
+      where: {
+        workspaceId,
+        integrationSource: "CONTENT_PORTAL",
+        integrationStatus: "ACTIVATING",
+        lastActivationAttemptAt: { lt: new Date(Date.now() - STUCK_ACTIVATING_THRESHOLD_MS) },
+      },
+      orderBy: { lastActivationAttemptAt: "asc" },
+      take: 10,
+      select: {
+        id: true,
+        externalRef: true,
+        postId: true,
+        name: true,
+        activationAttempts: true,
+        lastActivationAttemptAt: true,
+      },
+    }),
+    prisma.automation.count({
+      where: { workspaceId, integrationSource: "CONTENT_PORTAL", integrationStatus: "ACTIVATING" },
+    }),
   ]);
 
   return NextResponse.json({
@@ -101,6 +153,15 @@ export async function GET() {
       dmFailures,
       tokenRefreshFailures,
       operationalEvents,
+      // Section E5 — Content Portal's own diagnostics client (lib/openreply/client.ts)
+      // reads this to distinguish "activation genuinely failed" / "stuck past the
+      // worker's full retry ladder" from an ordinary in-progress retry.
+      automationIntegrationHealth: {
+        activatingCount,
+        stuckActivatingThresholdMinutes: STUCK_ACTIVATING_THRESHOLD_MS / 60_000,
+        recentFailures: integrationFailures,
+        stuckActivating,
+      },
     },
   });
 }

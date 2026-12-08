@@ -50,6 +50,27 @@ interface DiagnosticsData {
     createdAt: string;
     resolvedAt: string | null;
   }>;
+  automationIntegrationHealth: {
+    activatingCount: number;
+    stuckActivatingThresholdMinutes: number;
+    recentFailures: Array<{
+      id: string;
+      externalRef: string | null;
+      postId: string;
+      name: string;
+      activationError: string | null;
+      activationAttempts: number;
+      lastActivationAttemptAt: string | null;
+    }>;
+    stuckActivating: Array<{
+      id: string;
+      externalRef: string | null;
+      postId: string;
+      name: string;
+      activationAttempts: number;
+      lastActivationAttemptAt: string | null;
+    }>;
+  };
 }
 
 function formatDate(value: string) {
@@ -266,6 +287,56 @@ export default function DiagnosticsPage() {
         </Section>
 
       </div>
+
+      <Section title="Content Portal Integration Health">
+        {data?.automationIntegrationHealth ? (
+          <div className="space-y-4">
+            <p className="text-xs text-muted">
+              {data.automationIntegrationHealth.activatingCount} automation(s) currently activating.
+              Stuck threshold: {data.automationIntegrationHealth.stuckActivatingThresholdMinutes} min.
+            </p>
+            {data.automationIntegrationHealth.stuckActivating.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold uppercase text-warning">Stuck activating</p>
+                {data.automationIntegrationHealth.stuckActivating.map((item) => (
+                  <div key={item.id} className="border-b border-border pb-2 last:border-0">
+                    <p className="text-sm font-semibold text-foreground">{item.name}</p>
+                    <p className="mt-1 text-xs text-muted">
+                      post {item.postId} · {item.activationAttempts} attempt(s)
+                      {item.lastActivationAttemptAt
+                        ? ` · last attempt ${formatDate(item.lastActivationAttemptAt)}`
+                        : ""}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+            {data.automationIntegrationHealth.recentFailures.length ? (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold uppercase text-muted">Recent activation failures</p>
+                {data.automationIntegrationHealth.recentFailures.map((item) => (
+                  <div key={item.id} className="border-b border-border pb-2 last:border-0">
+                    <p className="text-sm font-semibold text-foreground">{item.name}</p>
+                    <p className="mt-1 text-xs text-error">
+                      {item.activationError ?? "Unknown error"}
+                    </p>
+                    <p className="mt-1 text-xs text-muted">
+                      post {item.postId} · {item.activationAttempts} attempt(s)
+                      {item.lastActivationAttemptAt
+                        ? ` · ${formatDate(item.lastActivationAttemptAt)}`
+                        : ""}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <EmptyState label="No recent Content Portal activation failures." />
+            )}
+          </div>
+        ) : (
+          <EmptyState label="No data." />
+        )}
+      </Section>
 
       <Section title="Operational Event Timeline">
         {data?.operationalEvents.length ? (
