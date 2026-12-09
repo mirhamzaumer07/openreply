@@ -43,7 +43,7 @@ const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DELIVERY_FAILURE_ALERT_THRESHOLD = 3;
 const WEBHOOK_FAILURE_ALERT_THRESHOLD = 3;
 
-function computeTokenHealth(tokenExpiresAt: Date | null): TokenHealth {
+export function computeTokenHealth(tokenExpiresAt: Date | null): TokenHealth {
   if (!tokenExpiresAt) return "UNKNOWN";
   const msRemaining = tokenExpiresAt.getTime() - Date.now();
   if (msRemaining <= 0) return "EXPIRED";

@@ -6,6 +6,23 @@ import {
   normalizeTopKeywords,
   summarizeDmStatuses,
 } from "@/lib/tracking/analytics";
+import {
+  computeConnectionState,
+  computeTokenHealth,
+} from "@/lib/external-api/account-health";
+
+function withAccountHealth<
+  T extends { tokenExpiresAt: Date | null; webhookSubscribed: boolean },
+>(account: T) {
+  return {
+    ...account,
+    connectionState: computeConnectionState(
+      account.tokenExpiresAt,
+      account.webhookSubscribed
+    ),
+    tokenHealth: computeTokenHealth(account.tokenExpiresAt),
+  };
+}
 
 export async function GET(request: NextRequest) {
   const workspaceId = await getCurrentWorkspaceId();
@@ -195,8 +212,8 @@ export async function GET(request: NextRequest) {
       userName: firstName,
       contactsCount: contactRows.length,
       workspace,
-      instagramAccount,
-      instagramAccounts,
+      instagramAccount: instagramAccount ? withAccountHealth(instagramAccount) : null,
+      instagramAccounts: instagramAccounts.map(withAccountHealth),
       selectedInstagramAccountId: selectedAccountId,
       totalAutomations,
       activeAutomations,

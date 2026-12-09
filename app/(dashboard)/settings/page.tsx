@@ -3,25 +3,25 @@
 import { Suspense, useEffect, useState } from "react";
 import type { AccountOption } from "@/components/account-select";
 import { InstagramConnectNotice } from "@/components/instagram-connect-notice";
+import {
+  describeAccountHealth,
+  summarizeConnectionStatus,
+  type AccountHealthFields,
+} from "@/lib/instagram-connection-status";
 
 interface SettingsData {
   workspace: {
     name: string;
     dmsSentThisPeriod: number;
   };
-  instagramAccount: {
-    id: string;
-    username: string;
-    instagramId: string;
-    tokenExpiresAt: string | null;
-    webhookSubscribed: boolean;
-  } | null;
-  instagramAccounts: Array<
-    AccountOption & {
-      tokenExpiresAt: string | null;
-      webhookSubscribed: boolean;
-    }
-  >;
+  instagramAccount:
+    | ({
+        id: string;
+        username: string;
+        instagramId: string;
+      } & AccountHealthFields)
+    | null;
+  instagramAccounts: Array<AccountOption & AccountHealthFields>;
 }
 
 interface WorkspaceMembersData {
@@ -123,6 +123,7 @@ export default function SettingsPage() {
   }
 
   const accounts = data?.instagramAccounts ?? [];
+  const connectionStatus = summarizeConnectionStatus(accounts);
   const canManageMembers =
     membersData?.currentUserRole === "OWNER" ||
     membersData?.currentUserRole === "ADMIN";
@@ -148,13 +149,9 @@ export default function SettingsPage() {
               </p>
             </div>
             <span
-              className={`px-3 py-1.5 rounded-full text-xs font-medium ${
-                accounts.length > 0
-                  ? "bg-success/10 text-success"
-                  : "bg-warning/10 text-warning"
-              }`}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium ${connectionStatus.badgeClassName}`}
             >
-              {accounts.length > 0 ? "Connected" : "Not connected"}
+              {connectionStatus.label}
             </span>
           </div>
 
@@ -177,34 +174,60 @@ export default function SettingsPage() {
                 Connect an Instagram professional account to launch campaigns.
               </p>
             )}
-            {accounts.map((account) => (
-              <div
-                key={account.id}
-                className="flex flex-col gap-3 rounded border border-border bg-surface/70 p-4 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div>
-                  <p className="text-sm font-semibold text-foreground">
-                    @{account.username}
-                  </p>
-                  <p className="mt-1 text-xs text-muted">
-                    Token expires{" "}
-                    {account.tokenExpiresAt
-                      ? new Date(account.tokenExpiresAt).toLocaleDateString()
-                      : "not available"}{" "}
-                    · {account.webhookSubscribed ? "Webhook ready" : "Webhook pending"}
-                  </p>
-                </div>
-                <button
-                  onClick={() => disconnectInstagram(account.id)}
-                  disabled={busy === `disconnect:${account.id}`}
-                  className="inline-flex items-center justify-center rounded border border-error/20 px-4 py-2 text-sm font-medium text-error transition-all hover:border-error/40 hover:bg-error/10 disabled:opacity-50"
+            {accounts.map((account) => {
+              const health = describeAccountHealth(account);
+              return (
+                <div
+                  key={account.id}
+                  className="flex flex-col gap-3 rounded border border-border bg-surface/70 p-4 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  {busy === `disconnect:${account.id}`
-                    ? "Disconnecting..."
-                    : "Disconnect"}
-                </button>
-              </div>
-            ))}
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-semibold text-foreground">
+                        @{account.username}
+                      </p>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${health.badgeClassName}`}
+                      >
+                        {health.label}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-muted">
+                      Token expires{" "}
+                      {account.tokenExpiresAt
+                        ? new Date(account.tokenExpiresAt).toLocaleDateString()
+                        : "not available"}{" "}
+                      · {account.webhookSubscribed ? "Webhook ready" : "Webhook pending"}
+                    </p>
+                    {health.needsReauth && (
+                      <p className="mt-1 text-xs text-muted">
+                        Reauthorize to refresh this connection — it reconnects the same
+                        account in place and does not require disconnecting first.
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {health.needsReauth && (
+                      <a
+                        href="/api/instagram/connect"
+                        className="inline-flex items-center justify-center rounded border border-accent/30 px-4 py-2 text-sm font-medium text-accent transition-all hover:border-accent/50 hover:bg-accent/10"
+                      >
+                        Reauthorize
+                      </a>
+                    )}
+                    <button
+                      onClick={() => disconnectInstagram(account.id)}
+                      disabled={busy === `disconnect:${account.id}`}
+                      className="inline-flex items-center justify-center rounded border border-error/20 px-4 py-2 text-sm font-medium text-error transition-all hover:border-error/40 hover:bg-error/10 disabled:opacity-50"
+                    >
+                      {busy === `disconnect:${account.id}`
+                        ? "Disconnecting..."
+                        : "Disconnect"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
